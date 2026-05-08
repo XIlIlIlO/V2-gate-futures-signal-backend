@@ -57,6 +57,8 @@ class GateFuturesWsShard:
         self.last_subscribe_error: str = ""
         self.last_raw_sample: str = ""  # Truncated sample of most recent message
         self.recent_errors: Deque[str] = deque(maxlen=10)
+        self.pong_count: int = 0
+        self.last_pong_at: float = 0.0
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -74,11 +76,13 @@ class GateFuturesWsShard:
     async def _run(self) -> None:
         backoff = 1.0
         while not self._stop.is_set():
+            heartbeat_task: Optional[asyncio.Task] = None
             try:
+                # Disable RFC 6455 ping — Gate ignores it. We send Gate-format
+                # application ping ourselves (channel="futures.ping").
                 async with websockets.connect(
                     self.url,
-                    ping_interval=20,
-                    ping_timeout=10,
+                    ping_interval=None,
                     close_timeout=5,
                     max_size=2**22,
                 ) as ws:
@@ -86,6 +90,7 @@ class GateFuturesWsShard:
                     self.connect_count += 1
                     backoff = 1.0
                     await self._subscribe_all(ws)
+                    heartbeat_task = asyncio.create_task(self._heartbeat(ws))
                     try:
                         await self.on_reconnect(self.symbols)
                     except Exception as e:
@@ -94,18 +99,39 @@ class GateFuturesWsShard:
                         self.recent_errors.append(msg)
                     await self._reader_loop(ws)
             except asyncio.CancelledError:
+                if heartbeat_task:
+                    heartbeat_task.cancel()
                 return
             except Exception as e:
                 msg = f"connect/loop: {type(e).__name__}: {e}"
                 self.last_error = msg
                 self.recent_errors.append(msg)
             finally:
+                if heartbeat_task and not heartbeat_task.done():
+                    heartbeat_task.cancel()
                 self.connected = False
 
             if self._stop.is_set():
                 return
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2.0, 30.0)
+
+    async def _heartbeat(self, ws) -> None:
+        """Send Gate application-level ping every 15s to keep the connection alive."""
+        try:
+            while True:
+                await asyncio.sleep(15)
+                msg = {
+                    "time": int(time.time()),
+                    "channel": "futures.ping",
+                }
+                await ws.send(json.dumps(msg))
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            err = f"heartbeat: {type(e).__name__}: {e}"
+            self.last_error = err
+            self.recent_errors.append(err)
 
     async def _subscribe_all(self, ws) -> None:
         for i, sym in enumerate(self.symbols):
@@ -144,6 +170,12 @@ class GateFuturesWsShard:
                 self.subscribe_error_count += 1
                 self.last_subscribe_error = err_msg
                 self.recent_errors.append(err_msg)
+                continue
+
+            # Gate application-level pong response
+            if channel == "futures.pong" or (channel == "futures.ping" and event != "subscribe"):
+                self.pong_count += 1
+                self.last_pong_at = time.time()
                 continue
 
             if channel != "futures.candlesticks":
@@ -195,6 +227,9 @@ class GateFuturesWsShard:
             "subscribe_ack_count": self.subscribe_ack_count,
             "subscribe_error_count": self.subscribe_error_count,
             "last_subscribe_error": self.last_subscribe_error,
+            "pong_count": self.pong_count,
+            "last_pong_at": self.last_pong_at,
+            "seconds_since_last_pong": (now - self.last_pong_at) if self.last_pong_at > 0 else None,
             "last_msg_at": self.last_msg_at,
             "seconds_since_last_msg": (now - self.last_msg_at) if self.last_msg_at > 0 else None,
             "last_error": self.last_error,
@@ -265,6 +300,7 @@ class GateFuturesWsSubscriber:
                 "subscribe_ack_count": sum(s.subscribe_ack_count for s in self.shards),
                 "subscribe_error_count": sum(s.subscribe_error_count for s in self.shards),
                 "connect_count": sum(s.connect_count for s in self.shards),
+                "pong_count": sum(s.pong_count for s in self.shards),
             },
             "shards": [s.status() for s in self.shards],
         }
