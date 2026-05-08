@@ -13,7 +13,8 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Awaitable, Callable, List, Optional
+from collections import deque
+from typing import Awaitable, Callable, Deque, List, Optional
 
 import websockets
 
@@ -43,10 +44,19 @@ class GateFuturesWsShard:
 
         self._task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
+
+        # Diagnostics
         self.connected: bool = False
         self.last_msg_at: float = 0.0
         self.connect_count: int = 0
         self.last_error: str = ""
+        self.msg_count: int = 0
+        self.update_count: int = 0
+        self.subscribe_ack_count: int = 0
+        self.subscribe_error_count: int = 0
+        self.last_subscribe_error: str = ""
+        self.last_raw_sample: str = ""  # Truncated sample of most recent message
+        self.recent_errors: Deque[str] = deque(maxlen=10)
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -76,16 +86,19 @@ class GateFuturesWsShard:
                     self.connect_count += 1
                     backoff = 1.0
                     await self._subscribe_all(ws)
-                    # Fire reconnect callback for gap-fill
                     try:
                         await self.on_reconnect(self.symbols)
                     except Exception as e:
-                        self.last_error = f"on_reconnect: {type(e).__name__}: {e}"
+                        msg = f"on_reconnect: {type(e).__name__}: {e}"
+                        self.last_error = msg
+                        self.recent_errors.append(msg)
                     await self._reader_loop(ws)
             except asyncio.CancelledError:
                 return
             except Exception as e:
-                self.last_error = f"{type(e).__name__}: {e}"
+                msg = f"connect/loop: {type(e).__name__}: {e}"
+                self.last_error = msg
+                self.recent_errors.append(msg)
             finally:
                 self.connected = False
 
@@ -109,19 +122,49 @@ class GateFuturesWsShard:
     async def _reader_loop(self, ws) -> None:
         async for raw in ws:
             self.last_msg_at = time.time()
+            self.msg_count += 1
+            # Keep a small sample for diagnostics
+            try:
+                sample = raw if isinstance(raw, str) else raw.decode("utf-8", "replace")
+            except Exception:
+                sample = "<binary>"
+            self.last_raw_sample = sample[:300]
+
             try:
                 data = json.loads(raw)
             except Exception:
                 continue
 
-            if data.get("channel") != "futures.candlesticks":
-                continue
+            channel = data.get("channel")
             event = data.get("event")
-            if event == "subscribe":
+            err = data.get("error")
+            if isinstance(err, dict) and err:
+                # Gate signals errors via {"error": {"code": .., "message": ..}}
+                err_msg = f"{channel}/{event}: code={err.get('code')} msg={err.get('message')}"
+                self.subscribe_error_count += 1
+                self.last_subscribe_error = err_msg
+                self.recent_errors.append(err_msg)
                 continue
+
+            if channel != "futures.candlesticks":
+                continue
+
+            if event == "subscribe":
+                # Subscribe ack — might include result.status
+                self.subscribe_ack_count += 1
+                result = data.get("result") or {}
+                status = result.get("status") if isinstance(result, dict) else None
+                if status and status != "success":
+                    err_msg = f"sub status={status} result={result}"
+                    self.subscribe_error_count += 1
+                    self.last_subscribe_error = err_msg
+                    self.recent_errors.append(err_msg)
+                continue
+
             if event != "update":
                 continue
 
+            self.update_count += 1
             result = data.get("result")
             if not isinstance(result, list):
                 continue
@@ -136,7 +179,30 @@ class GateFuturesWsShard:
                 try:
                     await self.on_candle(symbol, item)
                 except Exception as e:
-                    self.last_error = f"on_candle({symbol}): {type(e).__name__}: {e}"
+                    err_msg = f"on_candle({symbol}): {type(e).__name__}: {e}"
+                    self.last_error = err_msg
+                    self.recent_errors.append(err_msg)
+
+    def status(self) -> dict:
+        now = time.time()
+        return {
+            "id": self.shard_id,
+            "symbols": len(self.symbols),
+            "connected": self.connected,
+            "connect_count": self.connect_count,
+            "msg_count": self.msg_count,
+            "update_count": self.update_count,
+            "subscribe_ack_count": self.subscribe_ack_count,
+            "subscribe_error_count": self.subscribe_error_count,
+            "last_subscribe_error": self.last_subscribe_error,
+            "last_msg_at": self.last_msg_at,
+            "seconds_since_last_msg": (now - self.last_msg_at) if self.last_msg_at > 0 else None,
+            "last_error": self.last_error,
+            "recent_errors": list(self.recent_errors),
+            "last_raw_sample": self.last_raw_sample,
+            "first_symbol": self.symbols[0] if self.symbols else None,
+            "last_symbol": self.symbols[-1] if self.symbols else None,
+        }
 
 
 class GateFuturesWsSubscriber:
@@ -156,9 +222,9 @@ class GateFuturesWsSubscriber:
         self.on_reconnect = on_reconnect
         self.subscribe_chunk_delay_ms = subscribe_chunk_delay_ms
         self.shards: List[GateFuturesWsShard] = []
+        self.started_at: float = 0.0
 
     def start(self, symbols: List[str]) -> None:
-        # Split into shards
         chunks: List[List[str]] = []
         for i in range(0, len(symbols), self.symbols_per_shard):
             chunks.append(symbols[i : i + self.symbols_per_shard])
@@ -174,6 +240,7 @@ class GateFuturesWsSubscriber:
             )
             shard.start()
             self.shards.append(shard)
+        self.started_at = time.time()
 
     async def stop(self) -> None:
         if not self.shards:
@@ -184,17 +251,20 @@ class GateFuturesWsSubscriber:
         self.shards.clear()
 
     def status_snapshot(self) -> dict:
+        now = time.time()
         return {
+            "url": self.url,
+            "symbols_per_shard": self.symbols_per_shard,
             "shard_count": len(self.shards),
-            "shards": [
-                {
-                    "id": s.shard_id,
-                    "symbols": len(s.symbols),
-                    "connected": s.connected,
-                    "connect_count": s.connect_count,
-                    "last_msg_at": s.last_msg_at,
-                    "last_error": s.last_error,
-                }
-                for s in self.shards
-            ],
+            "started_at": self.started_at,
+            "uptime_seconds": (now - self.started_at) if self.started_at > 0 else 0,
+            "totals": {
+                "connected": sum(1 for s in self.shards if s.connected),
+                "msg_count": sum(s.msg_count for s in self.shards),
+                "update_count": sum(s.update_count for s in self.shards),
+                "subscribe_ack_count": sum(s.subscribe_ack_count for s in self.shards),
+                "subscribe_error_count": sum(s.subscribe_error_count for s in self.shards),
+                "connect_count": sum(s.connect_count for s in self.shards),
+            },
+            "shards": [s.status() for s in self.shards],
         }

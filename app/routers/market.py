@@ -32,6 +32,15 @@ async def get_rate_limit(request: Request):
     }
 
 
+@router.get("/ws-status")
+async def get_ws_status(request: Request):
+    """Diagnostic snapshot of the Gate WS subscriber and per-shard health."""
+    sub = getattr(request.app.state, "ws_subscriber", None)
+    if sub is None:
+        return {"ok": False, "error": "ws_subscriber not initialized"}
+    return {"ok": True, **sub.status_snapshot()}
+
+
 @router.get("/symbols")
 async def get_symbols(request: Request):
     state = request.app.state.market_state
