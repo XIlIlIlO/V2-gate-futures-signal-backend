@@ -2,14 +2,21 @@
 Market scanner — WS-driven real-time signal pipeline.
 
 Architecture:
-- Bootstrap: pulls full 2000 1m candles per symbol via REST on startup.
-- Steady state: WS subscriber pushes 1m candle ticks (live + final).
-  Each tick → merge → recompute 6 TF signals → diff vs previous → emit
-  signal_upsert / signal_remove + candle_update events.
-- Watchdog: periodically detects symbols whose last WS message is stale
-  and triggers REST gap-fill.
-- Integrity sweep: every 10s, full-fetches 2000 1m candles for 20 symbols
-  in round-robin, repairs any inconsistency.
+- Bootstrap runs symbol-by-symbol (REST 5rps). As each symbol completes its
+  initial 2000-candle fetch, it's marked READY and starts streaming WS ticks
+  through the fast incremental path.
+- Processor / watchdog / integrity tasks start immediately (before bootstrap
+  finishes), but only act on symbols in `_ready_symbols`.
+- Steady state: WS subscriber pushes 1m candle ticks. Each tick →
+  `_incremental_tick`:
+    1) merge 1m candle into state
+    2) broadcast 1m candle immediately (decoupled from signal compute)
+    3) aggregate derived TFs (incremental)
+    4) broadcast aggregated last-bar candle for each TF
+    5) run incremental UT Bot updates (O(1) per TF)
+    6) emit upsert/remove signal events
+- Watchdog & integrity sweep fall back to FULL recompute path
+  (`_recompute_all_tfs_locked`), which re-seeds the IncrementalContext.
 
 REST budget (5 rps cap, ~50/10s) is shared across bootstrap, gap-fill,
 integrity sweep, and on-demand /api/candles.
@@ -27,7 +34,7 @@ from app.services.aggregator import (
     aggregate_candles_incremental,
 )
 from app.services.futures_client import GateFuturesClient
-from app.services.signal_engine import SignalEngine
+from app.services.signal_engine import IncrementalContext, SignalEngine
 from app.services.webhook import WebhookSender
 from app.state import MarketState
 from app.ws_manager import WebSocketManager
@@ -40,7 +47,6 @@ def _current_period_start(timeframe: str) -> int:
 
 
 def _parse_ws_candle(item: dict, multiplier: float) -> Optional[Candle]:
-    """Parse a Gate futures.candlesticks update item into a Candle."""
     try:
         t = int(item["t"])
         o = float(item["o"])
@@ -49,7 +55,6 @@ def _parse_ws_candle(item: dict, multiplier: float) -> Optional[Candle]:
         c = float(item["c"])
         v_contracts = float(item.get("v", 0) or 0)
         coin_volume = v_contracts * multiplier
-        # Gate WS doesn't send quote volume — approximate as close × coin_volume
         quote_volume = c * coin_volume
         return Candle(
             time=t, open=o, high=h, low=l, close=c,
@@ -84,6 +89,9 @@ class MarketScanner:
         # Incremental aggregation cache: (symbol, tf) -> (prev_result, prev_1m_count)
         self._agg_cache: Dict[Tuple[str, str], Tuple[List[Candle], int]] = {}
 
+        # Per (symbol, tf) UT Bot incremental context
+        self._engine_ctx: Dict[Tuple[str, str], IncrementalContext] = {}
+
         # Per-symbol async lock (prevents concurrent recompute for same symbol)
         self._sym_locks: Dict[str, asyncio.Lock] = {}
 
@@ -93,12 +101,11 @@ class MarketScanner:
         self._last_recompute_at: Dict[str, float] = {}
         self._symbol_set: Set[str] = set()
 
+        # Symbols that have completed bootstrap and are eligible for WS hot path
+        self._ready_symbols: Set[str] = set()
+
         # Integrity sweep cursor
         self._sweep_idx: int = 0
-
-        # Suppress broadcast during bootstrap to avoid flooding any client
-        # that connects while we're seeding history.
-        self._broadcast_signals: bool = False
 
     # ── Lifecycle ──────────────────────────────────────────────────
 
@@ -125,18 +132,15 @@ class MarketScanner:
             await self.state.set_symbols(symbols)
             self._symbol_set = set(symbols)
 
-            if self.settings.bootstrap_on_start:
-                await self._bootstrap()
-
-            # Bootstrap done — enable broadcasting for incremental updates
-            self._broadcast_signals = True
-            await self.state.set_phase("ws_streaming")
-
-            # Background tasks for steady-state operation
+            # Start background tasks IMMEDIATELY — they gate on _ready_symbols
             self._processor_task = asyncio.create_task(self._processor_loop())
             self._watchdog_task = asyncio.create_task(self._watchdog_loop())
             self._integrity_task = asyncio.create_task(self._integrity_sweep_loop())
 
+            if self.settings.bootstrap_on_start:
+                await self._bootstrap()
+
+            await self.state.set_phase("ws_streaming")
             await self._stop_event.wait()
         except asyncio.CancelledError:
             return
@@ -156,8 +160,12 @@ class MarketScanner:
             try:
                 candles = await self.futures_client.fetch_candles(symbol, "1m", bootstrap_limit)
                 if candles:
-                    # REST returns through the current period — keep all (live bar will be replaced by WS soon)
                     await self._apply_full_1m(symbol, candles)
+                    # Mark ready — WS tick processor will now pick this symbol up.
+                    self._ready_symbols.add(symbol)
+                    # If a WS tick already arrived during bootstrap, queue it.
+                    if symbol in self._latest_ws_candle:
+                        self._dirty.add(symbol)
             except Exception as e:
                 await self.state.add_error(f"bootstrap {symbol}: {type(e).__name__}: {e}")
             if idx % 25 == 0:
@@ -166,7 +174,6 @@ class MarketScanner:
     # ── WS event handlers (called from ws_subscriber) ──────────────
 
     async def on_ws_candle(self, symbol: str, raw_item: dict) -> None:
-        """Called by GateFuturesWsSubscriber on every candle tick."""
         if symbol not in self._symbol_set:
             return
         multiplier = self.futures_client.multipliers.get(symbol, 1.0)
@@ -175,15 +182,17 @@ class MarketScanner:
             return
 
         self.state.mark_ws_message(symbol)
-        # Save latest tick; processor loop will pick it up
         self._latest_ws_candle[symbol] = candle
-        self._dirty.add(symbol)
+        if symbol in self._ready_symbols:
+            self._dirty.add(symbol)
 
     async def on_ws_reconnect(self, symbols: List[str]) -> None:
-        """Called when a shard reconnects — fill the gap with REST."""
+        """On shard reconnect — gap-fill via REST for ready symbols only."""
         for sym in symbols:
             if self._stop_event.is_set():
                 break
+            if sym not in self._ready_symbols:
+                continue
             try:
                 fill = await self.futures_client.fetch_candles(sym, "1m", 30)
                 if fill:
@@ -194,7 +203,6 @@ class MarketScanner:
     # ── Background loops ───────────────────────────────────────────
 
     async def _processor_loop(self) -> None:
-        """Drain dirty set; per-symbol throttled to avoid CPU storms."""
         tick = self.settings.processor_tick_ms / 1000.0
         min_interval = self.settings.recompute_min_interval_ms / 1000.0
         while not self._stop_event.is_set():
@@ -205,6 +213,9 @@ class MarketScanner:
                 now = time.monotonic()
                 ready: List[str] = []
                 for sym in list(self._dirty):
+                    if sym not in self._ready_symbols:
+                        # Not bootstrapped yet — skip (keep in dirty so we retry)
+                        continue
                     last = self._last_recompute_at.get(sym, 0.0)
                     if now - last >= min_interval:
                         ready.append(sym)
@@ -215,9 +226,9 @@ class MarketScanner:
                     if candle is None:
                         continue
                     try:
-                        await self._merge_and_recompute(sym, [candle], live_ok=True)
+                        await self._incremental_tick(sym, candle)
                     except Exception as e:
-                        await self.state.add_error(f"recompute {sym}: {type(e).__name__}: {e}")
+                        await self.state.add_error(f"incremental {sym}: {type(e).__name__}: {e}")
             except asyncio.CancelledError:
                 return
             except Exception as e:
@@ -232,7 +243,7 @@ class MarketScanner:
                 await asyncio.sleep(interval)
                 now = time.time()
                 stale: List[Tuple[str, float]] = []
-                for sym in self._symbol_set:
+                for sym in self._ready_symbols:
                     last = self.state.last_ws_msg_at.get(sym, 0.0)
                     age = now - last if last > 0 else 1e9
                     if age > stale_threshold:
@@ -260,14 +271,15 @@ class MarketScanner:
         while not self._stop_event.is_set():
             try:
                 await asyncio.sleep(interval)
-                symbols = list(self.state.symbols)
-                if not symbols:
+                # Only iterate ready symbols (bootstrap might still be filling others)
+                ready_list = sorted(self._ready_symbols)
+                if not ready_list:
                     continue
                 pulled: List[str] = []
                 for _ in range(batch):
-                    if self._sweep_idx >= len(symbols):
+                    if self._sweep_idx >= len(ready_list):
                         self._sweep_idx = 0
-                    pulled.append(symbols[self._sweep_idx])
+                    pulled.append(ready_list[self._sweep_idx])
                     self._sweep_idx += 1
                 for sym in pulled:
                     if self._stop_event.is_set():
@@ -285,7 +297,7 @@ class MarketScanner:
             except Exception as e:
                 await self.state.add_error(f"integrity loop: {type(e).__name__}: {e}")
 
-    # ── Core pipeline ──────────────────────────────────────────────
+    # ── Locks ──────────────────────────────────────────────────────
 
     def _get_sym_lock(self, symbol: str) -> asyncio.Lock:
         lock = self._sym_locks.get(symbol)
@@ -294,47 +306,118 @@ class MarketScanner:
             self._sym_locks[symbol] = lock
         return lock
 
+    # ── Fast path (WS tick) ────────────────────────────────────────
+
+    async def _incremental_tick(self, symbol: str, ws_candle: Candle) -> None:
+        """
+        Hot path for a single WS candle tick.
+
+        Strategy:
+          - All state/ctx mutation happens under the per-symbol lock.
+          - WS broadcasts happen AFTER lock release to avoid blocking other
+            ticks behind broadcast I/O.
+          - Order of broadcasts is 1m candle → derived candles → signal events,
+            so the chart updates with minimal latency.
+        """
+        candle_broadcasts: List[Tuple[str, Candle]] = []  # (tf, last_bar)
+        emit_events: List[Tuple[str, str, str, Optional[Signal]]] = []  # (tf, kind, id, sig)
+
+        async with self._get_sym_lock(symbol):
+            merged_1m = await self.state.merge_candles(symbol, "1m", [ws_candle])
+            if not merged_1m:
+                return
+            candle_broadcasts.append(("1m", merged_1m[-1]))
+
+            # Aggregate derived TFs (incremental); persist to state
+            derived_aggs: Dict[str, List[Candle]] = {}
+            for tf in DERIVED_TIMEFRAMES:
+                period = TIMEFRAME_SECONDS[tf]
+                cache_key = (symbol, tf)
+                prev_agg, prev_count = self._agg_cache.get(cache_key, ([], 0))
+                aggregated = aggregate_candles_incremental(
+                    prev_agg, merged_1m, period, prev_count,
+                )
+                self._agg_cache[cache_key] = (aggregated, len(merged_1m))
+                derived_aggs[tf] = aggregated
+                if aggregated:
+                    await self.state.set_candles(symbol, tf, aggregated)
+                    candle_broadcasts.append((tf, aggregated[-1]))
+
+            # Run incremental signal engine for all TFs (mutates ctx under lock)
+            tf_candle_pairs: List[Tuple[str, List[Candle]]] = [("1m", merged_1m)]
+            for tf in DERIVED_TIMEFRAMES:
+                tf_candle_pairs.append((tf, derived_aggs[tf]))
+
+            for tf, candles in tf_candle_pairs:
+                ctx = self._engine_ctx.get((symbol, tf))
+                if ctx is None or not candles:
+                    continue
+                live_cutoff = _current_period_start(tf)
+                events = self.engine.incremental_update(ctx, symbol, tf, candles, live_cutoff)
+                if not events:
+                    continue
+                # Apply to state.signals_by_symbol_tf for REST visibility
+                await self._apply_signal_events_to_state(symbol, tf, events)
+                for kind, sid, sig in events:
+                    emit_events.append((tf, kind, sid, sig))
+
+        # ── Outside the lock: broadcast candles first, then signal events ──
+        for tf, last_bar in candle_broadcasts:
+            await self.ws_manager.broadcast_candle(symbol, tf, last_bar)
+
+        for tf, kind, sid, sig in emit_events:
+            if kind == "upsert" and sig is not None:
+                status, _ = await self.state.upsert_recent_signal(sig)
+                if status in ("added", "updated"):
+                    await self.ws_manager.broadcast_signal_upsert(sig, status=status)
+                    if status == "added":
+                        await self.webhook_sender.send_signal(sig)
+            elif kind == "remove":
+                await self.state.remove_recent_signal(sid)
+                await self.ws_manager.broadcast_signal_remove(sid, symbol, tf)
+
+    async def _apply_signal_events_to_state(
+        self,
+        symbol: str,
+        timeframe: str,
+        events: List[Tuple[str, str, Optional[Signal]]],
+    ) -> None:
+        """Update signals_by_symbol_tf based on incremental events."""
+        if not events:
+            return
+        async with self.state.lock:
+            current = list(self.state.signals_by_symbol_tf.get((symbol, timeframe), []))
+            by_id = {s.id: s for s in current}
+            for kind, sid, sig in events:
+                if kind == "upsert" and sig is not None:
+                    by_id[sid] = sig
+                elif kind == "remove":
+                    by_id.pop(sid, None)
+            new_list = sorted(by_id.values(), key=lambda s: s.time)
+            # Cap at a reasonable length to prevent unbounded growth
+            self.state.signals_by_symbol_tf[(symbol, timeframe)] = new_list[-2000:]
+
+    # ── Full path (bootstrap / watchdog / integrity / on-demand) ──
+
     async def _apply_full_1m(self, symbol: str, candles: List[Candle]) -> None:
-        """
-        Replace 1m candles entirely (used by bootstrap and on-demand fetch).
-        Does NOT broadcast — clients receive the full state via REST/WS snapshot.
-        """
+        """Bootstrap and on-demand fetch path. Does NOT broadcast."""
         async with self._get_sym_lock(symbol):
             await self.state.set_candles(symbol, "1m", candles)
-            await self._recompute_all_tfs_locked(
+            await self._full_recompute_locked(
                 symbol, candles, broadcast_candles=False, broadcast_signals=False,
             )
 
     async def _apply_rest_completed(self, symbol: str, candles: List[Candle]) -> None:
-        """
-        Apply REST-fetched candles, but DO NOT overwrite the live (current-period) bar
-        that WS may already be tracking. Used by watchdog gap-fill and reconnect-fill.
-        """
+        """REST gap-fill (watchdog / reconnect). Skips the live bar."""
         cutoff = _current_period_start("1m")
         completed = [c for c in candles if c.time < cutoff]
         if not completed:
             return
         async with self._get_sym_lock(symbol):
             merged = await self.state.merge_candles(symbol, "1m", completed)
-            await self._recompute_all_tfs_locked(symbol, merged, broadcast_candles=True)
-
-    async def _merge_and_recompute(
-        self, symbol: str, new_candles: List[Candle], live_ok: bool = True
-    ) -> None:
-        """Merge new 1m candles (incl. live bar) and recompute everything."""
-        if not new_candles:
-            return
-        if not live_ok:
-            cutoff = _current_period_start("1m")
-            new_candles = [c for c in new_candles if c.time < cutoff]
-            if not new_candles:
-                return
-        async with self._get_sym_lock(symbol):
-            merged = await self.state.merge_candles(symbol, "1m", new_candles)
-            await self._recompute_all_tfs_locked(symbol, merged, broadcast_candles=True)
+            await self._full_recompute_locked(symbol, merged, broadcast_candles=True)
 
     async def _integrity_check(self, symbol: str, fresh_full: List[Candle]) -> None:
-        """Compare REST-fresh completed candles vs state; replace + recompute on diff."""
         cutoff = _current_period_start("1m")
         fresh_completed = [c for c in fresh_full if c.time < cutoff]
         if not fresh_completed:
@@ -351,62 +434,54 @@ class MarketScanner:
             else:
                 for t, fc in fresh_map.items():
                     sc = state_completed_map.get(t)
-                    if sc is None:
+                    if sc is None or sc.open != fc.open or sc.high != fc.high \
+                            or sc.low != fc.low or sc.close != fc.close:
                         diff = True
                         break
-                    if (sc.open != fc.open or sc.high != fc.high
-                            or sc.low != fc.low or sc.close != fc.close):
-                        diff = True
-                        break
-
             if not diff:
                 return
 
-            # Preserve any live bar (>= cutoff) that WS has been tracking
             live_bars = [c for c in state_1m if c.time >= cutoff]
             combined = sorted(
                 {c.time: c for c in (fresh_completed + live_bars)}.values(),
                 key=lambda c: c.time,
             )
             await self.state.set_candles(symbol, "1m", combined)
-            # Aggregation cache is now invalid — drop it for this symbol
             for tf in DERIVED_TIMEFRAMES:
                 self._agg_cache.pop((symbol, tf), None)
-            await self._recompute_all_tfs_locked(symbol, combined, broadcast_candles=True)
+            await self._full_recompute_locked(symbol, combined, broadcast_candles=True)
 
-    async def _recompute_all_tfs_locked(
+    async def _full_recompute_locked(
         self,
         symbol: str,
         merged_1m: List[Candle],
-        broadcast_candles: bool,
+        broadcast_candles: bool = True,
         broadcast_signals: bool = True,
     ) -> None:
         """
-        Caller must hold self._get_sym_lock(symbol).
-        Recomputes signals for 1m + all derived TFs, diffs vs previous, emits
-        upsert/remove events, broadcasts candle_update for changed last bars.
+        Full UT Bot recompute over all 6 TFs. Replaces signals_by_symbol_tf,
+        broadcasts candle deltas, diffs vs previous signals to emit events,
+        and re-seeds the IncrementalContext per TF for the hot path.
 
-        broadcast_signals=False suppresses WS emission of signal events
-        (state is still updated). Used by bootstrap and on-demand fetch.
+        Caller must hold self._get_sym_lock(symbol).
         """
         if not merged_1m:
             return
 
-        # Snapshot previous signals per (symbol, tf) for diffing
         prev_signals: Dict[str, List[Signal]] = {}
+        prev_last_candles: Dict[str, Optional[Candle]] = {}
         for tf in ["1m"] + list(DERIVED_TIMEFRAMES):
             prev_signals[tf] = await self.state.get_signals(symbol, tf, limit=10000)
-
-        prev_last_candles: Dict[str, Optional[Candle]] = {}
-        if broadcast_candles:
-            for tf in ["1m"] + list(DERIVED_TIMEFRAMES):
+            if broadcast_candles:
                 cur = await self.state.get_candles(symbol, tf, limit=1)
                 prev_last_candles[tf] = cur[-1] if cur else None
 
-        # 1m signals
+        # 1m signals + ctx seed
         signals_1m = self.engine.calculate_signals(symbol, "1m", merged_1m)
+        ctx_1m = self.engine.seed_context(symbol, "1m", merged_1m, _current_period_start("1m"))
+        if ctx_1m is not None:
+            self._engine_ctx[(symbol, "1m")] = ctx_1m
 
-        # Derived TFs
         derived_updates: List[Tuple[str, List[Candle], List[Signal]]] = []
         broadcast_candle_list: List[Tuple[str, Candle]] = []
         new_signals_by_tf: Dict[str, List[Signal]] = {"1m": signals_1m}
@@ -415,25 +490,26 @@ class MarketScanner:
             period = TIMEFRAME_SECONDS[tf]
             cache_key = (symbol, tf)
             prev_agg, prev_count = self._agg_cache.get(cache_key, ([], 0))
-            aggregated = aggregate_candles_incremental(
-                prev_agg, merged_1m, period, prev_count,
-            )
+            aggregated = aggregate_candles_incremental(prev_agg, merged_1m, period, prev_count)
             self._agg_cache[cache_key] = (aggregated, len(merged_1m))
 
             signals_tf = self.engine.calculate_signals(symbol, tf, aggregated)
             derived_updates.append((tf, aggregated, signals_tf))
             new_signals_by_tf[tf] = signals_tf
 
+            # Seed incremental ctx for this TF
+            ctx_tf = self.engine.seed_context(symbol, tf, aggregated, _current_period_start(tf))
+            if ctx_tf is not None:
+                self._engine_ctx[(symbol, tf)] = ctx_tf
+
             if aggregated:
                 broadcast_candle_list.append((tf, aggregated[-1]))
 
-        # Persist candles + signals (single lock)
-        derived_updates_with_1m: List[Tuple[str, List[Candle], List[Signal]]] = [
+        all_updates: List[Tuple[str, List[Candle], List[Signal]]] = [
             ("1m", merged_1m, signals_1m)
         ] + derived_updates
-        await self.state.batch_update_symbol(symbol, derived_updates_with_1m)
+        await self.state.batch_update_symbol(symbol, all_updates)
 
-        # Broadcast candle_update for last bar of each TF if changed
         if broadcast_candles:
             if merged_1m and self._candle_changed(prev_last_candles.get("1m"), merged_1m[-1]):
                 await self.ws_manager.broadcast_candle(symbol, "1m", merged_1m[-1])
@@ -441,10 +517,8 @@ class MarketScanner:
                 if self._candle_changed(prev_last_candles.get(tf), last):
                     await self.ws_manager.broadcast_candle(symbol, tf, last)
 
-        # Diff and emit signal events for each TF
-        emit = broadcast_signals and self._broadcast_signals
         for tf, new_sigs in new_signals_by_tf.items():
-            await self._diff_and_emit_signals(symbol, tf, prev_signals[tf], new_sigs, emit=emit)
+            await self._diff_and_emit_signals(symbol, tf, prev_signals[tf], new_sigs, emit=broadcast_signals)
 
     async def _diff_and_emit_signals(
         self,
@@ -454,62 +528,45 @@ class MarketScanner:
         new_list: List[Signal],
         emit: bool = True,
     ) -> None:
-        """
-        Compare prev vs new signals for one (symbol, timeframe).
-        Emit signal_upsert for new/changed, signal_remove for disappeared.
-        State is always updated; WS broadcast / webhook gated by `emit`.
-        """
         prev_map = {s.id: s for s in prev_list}
         new_map = {s.id: s for s in new_list}
 
-        broadcast = emit
-
-        # Removed (in prev but not new): pos transition disappeared at that bar
         for sid in prev_map.keys() - new_map.keys():
             await self.state.remove_recent_signal(sid)
-            if broadcast:
+            if emit:
                 await self.ws_manager.broadcast_signal_remove(sid, symbol, timeframe)
 
-        # Added or changed
         for sid, sig in new_map.items():
             prev = prev_map.get(sid)
             if prev is None:
                 status, _ = await self.state.upsert_recent_signal(sig)
-                if status in ("added", "updated"):
-                    if broadcast:
-                        await self.ws_manager.broadcast_signal_upsert(sig, status=status)
-                        if status == "added":
-                            await self.webhook_sender.send_signal(sig)
+                if status in ("added", "updated") and emit:
+                    await self.ws_manager.broadcast_signal_upsert(sig, status=status)
+                    if status == "added":
+                        await self.webhook_sender.send_signal(sig)
             else:
                 if prev.type != sig.type or prev.score != sig.score or prev.price != sig.price:
                     status, _ = await self.state.upsert_recent_signal(sig)
-                    if status in ("added", "updated"):
-                        if broadcast:
-                            await self.ws_manager.broadcast_signal_upsert(sig, status=status)
-                            # Don't re-fire webhook for in-bar flips — webhook only on first emergence
-                            if status == "added":
-                                await self.webhook_sender.send_signal(sig)
+                    if status in ("added", "updated") and emit:
+                        await self.ws_manager.broadcast_signal_upsert(sig, status=status)
+                        if status == "added":
+                            await self.webhook_sender.send_signal(sig)
 
-    # ── Public helpers (used by REST endpoints) ────────────────────
+    # ── Public helpers (REST endpoints) ────────────────────────────
 
     async def fetch_symbol_timeframe(
         self, symbol: str, _timeframe: str, force_limit: Optional[int] = None
     ) -> None:
-        """
-        On-demand pull for a single symbol (used by /api/candles when missing).
-        We always fetch 1m candles (higher TFs are derived); _timeframe is
-        accepted positionally for caller convenience.
-        """
         limit = force_limit or self.settings.candle_limit_for("1m")
         try:
             candles = await self.futures_client.fetch_candles(symbol.upper(), "1m", limit)
             if candles:
                 await self._apply_full_1m(symbol.upper(), candles)
+                self._ready_symbols.add(symbol.upper())
         except Exception as e:
             await self.state.add_error(f"fetch {symbol}: {type(e).__name__}: {e}")
 
     async def scan_once(self) -> None:
-        """Manual full sweep (used by POST /api/scan/once). Reuses integrity logic."""
         symbols = list(self.state.symbols)
         for sym in symbols:
             if self._stop_event.is_set():
@@ -524,7 +581,6 @@ class MarketScanner:
                 await self.state.add_error(f"scan_once {sym}: {type(e).__name__}: {e}")
 
     async def scan_timeframe(self, timeframe: str, full_bootstrap: bool = False) -> None:
-        # All TFs derive from 1m, so the requested timeframe is recorded as phase only.
         await self.state.set_phase(f"manual_scan:{timeframe}")
         if full_bootstrap:
             await self._bootstrap()
@@ -542,3 +598,12 @@ class MarketScanner:
             or prev.low != current.low
             or prev.volume != current.volume
         )
+
+    # ── Diagnostics ───────────────────────────────────────────────
+
+    def ready_status(self) -> dict:
+        return {
+            "ready_count": len(self._ready_symbols),
+            "total_symbols": len(self._symbol_set),
+            "dirty_count": len(self._dirty),
+        }

@@ -36,9 +36,13 @@ async def get_rate_limit(request: Request):
 async def get_ws_status(request: Request):
     """Diagnostic snapshot of the Gate WS subscriber and per-shard health."""
     sub = getattr(request.app.state, "ws_subscriber", None)
+    scanner = getattr(request.app.state, "scanner", None)
     if sub is None:
         return {"ok": False, "error": "ws_subscriber not initialized"}
-    return {"ok": True, **sub.status_snapshot()}
+    out = {"ok": True, **sub.status_snapshot()}
+    if scanner is not None and hasattr(scanner, "ready_status"):
+        out["scanner"] = scanner.ready_status()
+    return out
 
 
 @router.get("/symbols")
